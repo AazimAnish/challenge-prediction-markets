@@ -39,9 +39,28 @@ contract PredictionMarket is Ownable {
 
     /// Checkpoint 2 ///
 
+    // Immutable variables (set once in constructor)
+    address public immutable i_oracle;
+    string public s_question;
+    uint256 public immutable i_initialTokenValue;
+    uint8 public immutable i_initialYesProbability;
+    uint8 public immutable i_percentageLocked;
+
+    // State variables
+    uint256 public s_ethCollateral;
+    uint256 public s_lpTradingRevenue;
+
     /// Checkpoint 3 ///
 
+    // Token contracts
+    PredictionMarketToken public immutable i_yesToken;
+    PredictionMarketToken public immutable i_noToken;
+
     /// Checkpoint 5 ///
+
+    // Oracle state variables
+    bool public s_isReported;
+    PredictionMarketToken public s_winningToken;
 
     /////////////////////////
     /// Events //////
@@ -61,9 +80,37 @@ contract PredictionMarket is Ownable {
 
     /// Checkpoint 5 ///
 
+    modifier predictionNotReported() {
+        if (s_isReported) {
+            revert PredictionMarket__PredictionAlreadyReported();
+        }
+        _;
+    }
+
     /// Checkpoint 6 ///
 
+    modifier predictionReported() {
+        if (!s_isReported) {
+            revert PredictionMarket__PredictionNotReported();
+        }
+        _;
+    }
+
     /// Checkpoint 8 ///
+
+    modifier amountGreaterThanZero(uint256 _amount) {
+        if (_amount == 0) {
+            revert PredictionMarket__AmountMustBeGreaterThanZero();
+        }
+        _;
+    }
+
+    modifier notOwner() {
+        if (msg.sender == owner()) {
+            revert PredictionMarket__OwnerCannotCall();
+        }
+        _;
+    }
 
     //////////////////
     ////Constructor///
@@ -78,7 +125,47 @@ contract PredictionMarket is Ownable {
         uint8 _percentageToLock
     ) payable Ownable(_liquidityProvider) {
         /// Checkpoint 2 ////
+        // Validate inputs
+        if (msg.value == 0) {
+            revert PredictionMarket__MustProvideETHForInitialLiquidity();
+        }
+
+        if (_initialYesProbability == 0 || _initialYesProbability >= 100) {
+            revert PredictionMarket__InvalidProbability();
+        }
+
+        if (_percentageToLock == 0 || _percentageToLock >= 100) {
+            revert PredictionMarket__InvalidPercentageToLock();
+        }
+
+        // Set immutable variables
+        i_oracle = _oracle;
+        i_initialTokenValue = _initialTokenValue;
+        i_initialYesProbability = _initialYesProbability;
+        i_percentageLocked = _percentageToLock;
+
+        // Set state variables
+        s_question = _question;
+        s_ethCollateral = msg.value;
+        s_lpTradingRevenue = 0;
+        s_isReported = false;
+
         /// Checkpoint 3 ////
+        // Calculate initial token amount based on ETH sent (accounting for ERC20 decimals)
+        uint256 initialTokenAmount = (msg.value * PRECISION) / _initialTokenValue;
+
+        // Deploy the Yes and No token contracts
+        i_yesToken = new PredictionMarketToken("Yes", "Y", _liquidityProvider, initialTokenAmount);
+        i_noToken = new PredictionMarketToken("No", "N", _liquidityProvider, initialTokenAmount);
+
+        // Calculate locked tokens to simulate initial probability
+        uint256 lockedYes = (initialTokenAmount * _initialYesProbability * _percentageToLock * 2) / 10000;
+        uint256 lockedNo = (initialTokenAmount * (100 - _initialYesProbability) * _percentageToLock * 2) / 10000;
+
+        // Transfer locked tokens to the liquidity provider to simulate initial probability
+        // The locked tokens stay with the liquidity provider (not available for trading)
+        i_yesToken.transfer(_liquidityProvider, lockedYes);
+        i_noToken.transfer(_liquidityProvider, lockedNo);
     }
 
     /////////////////
@@ -89,8 +176,23 @@ contract PredictionMarket is Ownable {
      * @notice Add liquidity to the prediction market and mint tokens
      * @dev Only the owner can add liquidity and only if the prediction is not reported
      */
-    function addLiquidity() external payable onlyOwner {
+    function addLiquidity() external payable onlyOwner predictionNotReported {
         //// Checkpoint 4 ////
+        if (msg.value == 0) {
+            revert PredictionMarket__MustProvideETHForInitialLiquidity();
+        }
+
+        // Calculate additional token amount based on ETH sent
+        uint256 additionalTokenAmount = (msg.value * PRECISION) / i_initialTokenValue;
+
+        // Mint additional tokens to the contract
+        i_yesToken.mint(address(this), additionalTokenAmount);
+        i_noToken.mint(address(this), additionalTokenAmount);
+
+        // Update collateral
+        s_ethCollateral += msg.value;
+
+        emit LiquidityAdded(msg.sender, msg.value, additionalTokenAmount);
     }
 
     /**
@@ -98,8 +200,41 @@ contract PredictionMarket is Ownable {
      * @dev Only the owner can remove liquidity and only if the prediction is not reported
      * @param _ethToWithdraw Amount of ETH to withdraw from liquidity pool
      */
-    function removeLiquidity(uint256 _ethToWithdraw) external onlyOwner {
+    function removeLiquidity(uint256 _ethToWithdraw) external onlyOwner predictionNotReported {
         //// Checkpoint 4 ////
+        if (_ethToWithdraw == 0) {
+            revert PredictionMarket__AmountMustBeGreaterThanZero();
+        }
+
+        // Calculate tokens to burn based on ETH being withdrawn
+        uint256 tokensToRemove = (_ethToWithdraw * PRECISION) / i_initialTokenValue;
+
+        // Check if contract has enough tokens to burn first
+        if (tokensToRemove > i_yesToken.balanceOf(address(this))) {
+            revert PredictionMarket__InsufficientTokenReserve(Outcome.YES, tokensToRemove);
+        }
+        if (tokensToRemove > i_noToken.balanceOf(address(this))) {
+            revert PredictionMarket__InsufficientTokenReserve(Outcome.NO, tokensToRemove);
+        }
+
+        if (_ethToWithdraw > s_ethCollateral) {
+            revert PredictionMarket__InsufficientLiquidity();
+        }
+
+        // Burn tokens from contract
+        i_yesToken.burn(address(this), tokensToRemove);
+        i_noToken.burn(address(this), tokensToRemove);
+
+        // Update collateral
+        s_ethCollateral -= _ethToWithdraw;
+
+        // Transfer ETH to owner
+        (bool success, ) = payable(msg.sender).call{value: _ethToWithdraw}("");
+        if (!success) {
+            revert PredictionMarket__ETHTransferFailed();
+        }
+
+        emit LiquidityRemoved(msg.sender, _ethToWithdraw, tokensToRemove);
     }
 
     /**
@@ -107,8 +242,22 @@ contract PredictionMarket is Ownable {
      * @dev Only the oracle can report the winning outcome and only if the prediction is not reported
      * @param _winningOutcome The winning outcome (YES or NO)
      */
-    function report(Outcome _winningOutcome) external {
+    function report(Outcome _winningOutcome) external predictionNotReported {
         //// Checkpoint 5 ////
+        if (msg.sender != i_oracle) {
+            revert PredictionMarket__OnlyOracleCanReport();
+        }
+
+        // Set the winning outcome
+        s_isReported = true;
+
+        if (_winningOutcome == Outcome.YES) {
+            s_winningToken = i_yesToken;
+        } else {
+            s_winningToken = i_noToken;
+        }
+
+        emit MarketReported(msg.sender, _winningOutcome, address(s_winningToken));
     }
 
     /**
@@ -116,8 +265,33 @@ contract PredictionMarket is Ownable {
      * @dev Only callable by the owner and only if the prediction is resolved
      * @return ethRedeemed The amount of ETH redeemed
      */
-    function resolveMarketAndWithdraw() external onlyOwner returns (uint256 ethRedeemed) {
+    function resolveMarketAndWithdraw() external onlyOwner predictionReported returns (uint256 ethRedeemed) {
         /// Checkpoint 6 ////
+        // Get the winning token balance held by the contract
+        uint256 winningTokenBalance = s_winningToken.balanceOf(address(this));
+
+        // Calculate ETH value of winning tokens
+        uint256 winningTokenValue = (winningTokenBalance * i_initialTokenValue) / PRECISION;
+
+        // Burn the winning tokens held by the contract
+        if (winningTokenBalance > 0) {
+            s_winningToken.burn(address(this), winningTokenBalance);
+        }
+
+        // Calculate total ETH to send: winning token value + trading revenue
+        ethRedeemed = winningTokenValue + s_lpTradingRevenue;
+
+        // Reset state variables
+        s_ethCollateral = 0;
+        s_lpTradingRevenue = 0;
+
+        // Transfer ETH to owner
+        (bool success, ) = payable(msg.sender).call{value: ethRedeemed}("");
+        if (!success) {
+            revert PredictionMarket__ETHTransferFailed();
+        }
+
+        emit MarketResolved(msg.sender, ethRedeemed);
     }
 
     /**
@@ -125,8 +299,30 @@ contract PredictionMarket is Ownable {
      * @param _outcome The possible outcome (YES or NO) to buy tokens for
      * @param _amountTokenToBuy Amount of tokens to purchase
      */
-    function buyTokensWithETH(Outcome _outcome, uint256 _amountTokenToBuy) external payable {
+    function buyTokensWithETH(Outcome _outcome, uint256 _amountTokenToBuy) external payable predictionNotReported amountGreaterThanZero(_amountTokenToBuy) notOwner {
         /// Checkpoint 8 ////
+        // Check if contract has enough tokens to sell
+        PredictionMarketToken targetToken = _outcome == Outcome.YES ? i_yesToken : i_noToken;
+        if (_amountTokenToBuy > targetToken.balanceOf(address(this))) {
+            revert PredictionMarket__InsufficientTokenReserve(_outcome, _amountTokenToBuy);
+        }
+
+        // Check if ETH sent matches the exact price
+        uint256 expectedPrice = getBuyPriceInEth(_outcome, _amountTokenToBuy);
+        if (msg.value != expectedPrice) {
+            revert PredictionMarket__MustSendExactETHAmount();
+        }
+
+        // Update trading revenue
+        s_lpTradingRevenue += msg.value;
+
+        // Transfer tokens to buyer
+        bool success = targetToken.transfer(msg.sender, _amountTokenToBuy);
+        if (!success) {
+            revert PredictionMarket__TokenTransferFailed();
+        }
+
+        emit TokensPurchased(msg.sender, _outcome, _amountTokenToBuy, msg.value);
     }
 
     /**
@@ -134,8 +330,44 @@ contract PredictionMarket is Ownable {
      * @param _outcome The possible outcome (YES or NO) to sell tokens for
      * @param _tradingAmount The amount of tokens to sell
      */
-    function sellTokensForEth(Outcome _outcome, uint256 _tradingAmount) external {
+    function sellTokensForEth(Outcome _outcome, uint256 _tradingAmount) external predictionNotReported amountGreaterThanZero(_tradingAmount) notOwner {
         /// Checkpoint 8 ////
+        PredictionMarketToken targetToken = _outcome == Outcome.YES ? i_yesToken : i_noToken;
+
+        // Check if user has enough tokens to sell
+        if (_tradingAmount > targetToken.balanceOf(msg.sender)) {
+            revert PredictionMarket__InsufficientBalance(_tradingAmount, targetToken.balanceOf(msg.sender));
+        }
+
+        // Check if user has approved the contract to transfer their tokens
+        if (_tradingAmount > targetToken.allowance(msg.sender, address(this))) {
+            revert PredictionMarket__InsufficientAllowance(_tradingAmount, targetToken.allowance(msg.sender, address(this)));
+        }
+
+        // Calculate ETH to pay using sell price
+        uint256 ethToPay = getSellPriceInEth(_outcome, _tradingAmount);
+
+        // Check if contract has enough ETH to pay out
+        if (ethToPay > s_lpTradingRevenue) {
+            revert PredictionMarket__InsufficientLiquidity();
+        }
+
+        // Deduct ETH from trading revenue
+        s_lpTradingRevenue -= ethToPay;
+
+        // Transfer tokens from user to contract
+        bool transferSuccess = targetToken.transferFrom(msg.sender, address(this), _tradingAmount);
+        if (!transferSuccess) {
+            revert PredictionMarket__TokenTransferFailed();
+        }
+
+        // Transfer ETH to seller
+        (bool ethSuccess, ) = payable(msg.sender).call{value: ethToPay}("");
+        if (!ethSuccess) {
+            revert PredictionMarket__ETHTransferFailed();
+        }
+
+        emit TokensSold(msg.sender, _outcome, _tradingAmount, ethToPay);
     }
 
     /**
@@ -143,8 +375,35 @@ contract PredictionMarket is Ownable {
      * @dev Only if the prediction is resolved
      * @param _amount The amount of winning tokens to redeem
      */
-    function redeemWinningTokens(uint256 _amount) external {
+    function redeemWinningTokens(uint256 _amount) external predictionReported amountGreaterThanZero(_amount) notOwner {
         /// Checkpoint 9 ////
+        // Check if user has winning tokens to redeem
+        uint256 userWinningTokens = s_winningToken.balanceOf(msg.sender);
+        if (_amount > userWinningTokens) {
+            revert PredictionMarket__InsufficientWinningTokens();
+        }
+
+        // Calculate ETH payout based on winning tokens
+        uint256 ethPayout = (_amount * i_initialTokenValue) / PRECISION;
+
+        // Check if contract has enough ETH collateral to pay out
+        if (ethPayout > s_ethCollateral) {
+            revert PredictionMarket__InsufficientLiquidity();
+        }
+
+        // Subtract from collateral
+        s_ethCollateral -= ethPayout;
+
+        // Burn the winning tokens from user
+        s_winningToken.burn(msg.sender, _amount);
+
+        // Transfer ETH to user
+        (bool success, ) = payable(msg.sender).call{value: ethPayout}("");
+        if (!success) {
+            revert PredictionMarket__ETHTransferFailed();
+        }
+
+        emit WinningTokensRedeemed(msg.sender, _amount, ethPayout);
     }
 
     /**
@@ -155,6 +414,7 @@ contract PredictionMarket is Ownable {
      */
     function getBuyPriceInEth(Outcome _outcome, uint256 _tradingAmount) public view returns (uint256) {
         /// Checkpoint 7 ////
+        return _calculatePriceInEth(_outcome, _tradingAmount, false);
     }
 
     /**
@@ -165,6 +425,7 @@ contract PredictionMarket is Ownable {
      */
     function getSellPriceInEth(Outcome _outcome, uint256 _tradingAmount) public view returns (uint256) {
         /// Checkpoint 7 ////
+        return _calculatePriceInEth(_outcome, _tradingAmount, true);
     }
 
     /////////////////////////
@@ -183,6 +444,52 @@ contract PredictionMarket is Ownable {
         bool _isSelling
     ) private view returns (uint256) {
         /// Checkpoint 7 ////
+        if (_tradingAmount == 0) {
+            return 0;
+        }
+
+        // Get current reserves
+        (uint256 targetReserve, uint256 otherReserve) = _getCurrentReserves(_outcome);
+
+        // Calculate current tokens sold (total supply - current reserve)
+        uint256 targetTotalSupply = _outcome == Outcome.YES ? i_yesToken.totalSupply() : i_noToken.totalSupply();
+        uint256 otherTotalSupply = _outcome == Outcome.YES ? i_noToken.totalSupply() : i_yesToken.totalSupply();
+
+        uint256 targetTokensSold = targetTotalSupply - targetReserve;
+        uint256 otherTokensSold = otherTotalSupply - otherReserve;
+
+        // Calculate probability before trade (locked tokens already reflected in the sold amounts)
+        uint256 totalSoldBefore = targetTokensSold + otherTokensSold;
+        uint256 probabilityBefore = _calculateProbability(targetTokensSold, totalSoldBefore);
+
+        // Calculate probability after trade
+        uint256 targetSoldAfter;
+        uint256 totalSoldAfter;
+        if (_isSelling) {
+            // Selling reduces tokens sold (increases reserve)
+            if (targetTokensSold >= _tradingAmount) {
+                targetSoldAfter = targetTokensSold - _tradingAmount;
+                totalSoldAfter = totalSoldBefore - _tradingAmount;
+            } else {
+                revert PredictionMarket__InsufficientTokenReserve(_outcome, _tradingAmount);
+            }
+        } else {
+            // Buying increases tokens sold (decreases reserve)
+            if (targetReserve >= _tradingAmount) {
+                targetSoldAfter = targetTokensSold + _tradingAmount;
+                totalSoldAfter = totalSoldBefore + _tradingAmount;
+            } else {
+                revert PredictionMarket__InsufficientLiquidity();
+            }
+        }
+
+        uint256 probabilityAfter = _calculateProbability(targetSoldAfter, totalSoldAfter);
+
+        // Calculate average probability
+        uint256 probabilityAvg = (probabilityBefore + probabilityAfter) / 2;
+
+        // Calculate price: initialTokenValue * probabilityAvg * tradingAmount
+        return (i_initialTokenValue * probabilityAvg * _tradingAmount) / (PRECISION * PRECISION);
     }
 
     /**
@@ -192,6 +499,14 @@ contract PredictionMarket is Ownable {
      */
     function _getCurrentReserves(Outcome _outcome) private view returns (uint256, uint256) {
         /// Checkpoint 7 ////
+        uint256 yesReserve = i_yesToken.balanceOf(address(this));
+        uint256 noReserve = i_noToken.balanceOf(address(this));
+
+        if (_outcome == Outcome.YES) {
+            return (yesReserve, noReserve);
+        } else {
+            return (noReserve, yesReserve);
+        }
     }
 
     /**
@@ -202,6 +517,10 @@ contract PredictionMarket is Ownable {
      */
     function _calculateProbability(uint256 tokensSold, uint256 totalSold) private pure returns (uint256) {
         /// Checkpoint 7 ////
+        if (totalSold == 0) {
+            return 0;
+        }
+        return (tokensSold * PRECISION) / totalSold;
     }
 
     /////////////////////////
@@ -234,22 +553,22 @@ contract PredictionMarket is Ownable {
         )
     {
         /// Checkpoint 3 ////
-        // oracle = i_oracle;
-        // initialTokenValue = i_initialTokenValue;
-        // percentageLocked = i_percentageLocked;
-        // initialProbability = i_initialYesProbability;
-        // question = s_question;
-        // ethCollateral = s_ethCollateral;
-        // lpTradingRevenue = s_lpTradingRevenue;
-        // predictionMarketOwner = owner();
-        // yesToken = address(i_yesToken);
-        // noToken = address(i_noToken);
-        // outcome1 = i_yesToken.name();
-        // outcome2 = i_noToken.name();
-        // yesTokenReserve = i_yesToken.balanceOf(address(this));
-        // noTokenReserve = i_noToken.balanceOf(address(this));
+        oracle = i_oracle;
+        initialTokenValue = i_initialTokenValue;
+        percentageLocked = i_percentageLocked;
+        initialProbability = i_initialYesProbability;
+        question = s_question;
+        ethCollateral = s_ethCollateral;
+        lpTradingRevenue = s_lpTradingRevenue;
+        predictionMarketOwner = owner();
+        yesToken = address(i_yesToken);
+        noToken = address(i_noToken);
+        outcome1 = i_yesToken.name();
+        outcome2 = i_noToken.name();
+        yesTokenReserve = i_yesToken.balanceOf(address(this));
+        noTokenReserve = i_noToken.balanceOf(address(this));
         /// Checkpoint 5 ////
-        // isReported = s_isReported;
-        // winningToken = address(s_winningToken);
+        isReported = s_isReported;
+        winningToken = address(s_winningToken);
     }
 }
